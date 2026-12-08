@@ -74,20 +74,43 @@ export const IpoPage = () => {
   const [isScraping, setIsScraping] = useState(false);
   const [syncStatus, setSyncStatus] = useState(getWeeklySyncStatus());
   const [syncMessage, setSyncMessage] = useState('');
+  const [syncSeverity, setSyncSeverity] = useState('success');
   const [allIpos, setAllIpos] = useState(() => getEnrichedIpos());
 
   useEffect(() => {
-    const cleanup = initWeeklyIpoScheduler((syncedIpos) => {
-      setSyncStatus(getWeeklySyncStatus());
-      if (syncedIpos && syncedIpos.length > 0) {
-        setAllIpos(getEnrichedIpos(syncedIpos));
+    const cleanup = initWeeklyIpoScheduler(
+      (syncedIpos, res) => {
+        setIsScraping(false);
+        const updatedStatus = getWeeklySyncStatus();
+        setSyncStatus(updatedStatus);
+        if (syncedIpos && syncedIpos.length > 0) {
+          const enriched = getEnrichedIpos(syncedIpos);
+          setAllIpos(enriched);
+          if (res?.isLive) {
+            setSyncSeverity('success');
+            setSyncMessage(`Auto-synced ${enriched.length} live IPOs from Chittorgarh for week (${updatedStatus.comingWeekRange}). ✅`);
+            setTimeout(() => setSyncMessage(''), 6000);
+          } else {
+            setSyncSeverity('warning');
+            setSyncMessage('Live Chittorgarh feed was unreachable during auto-sync; displaying fallback models. Click "Run Auto-Scrape" to retry.');
+          }
+        } else {
+          setSyncSeverity('warning');
+          setSyncMessage('Auto-sync failed to reach Chittorgarh; displaying cached/baseline IPOs.');
+        }
+      },
+      () => {
+        setIsScraping(true);
+        setSyncSeverity('info');
+        setSyncMessage('Auto-scraping live Chittorgarh IPO calendar for this week...');
       }
-    });
+    );
     return cleanup;
   }, []);
 
   const handleManualWeeklyScrape = async () => {
     setIsScraping(true);
+    setSyncSeverity('info');
     setSyncMessage('Connecting to live Chittorgarh calendar & auditing active IPOs...');
     try {
       const res = await autoScrapeChittorgarh();
@@ -97,18 +120,21 @@ export const IpoPage = () => {
         const enriched = getEnrichedIpos(res.ipos);
         setAllIpos(enriched);
         if (res.isLive) {
+          setSyncSeverity('success');
           setSyncMessage(`Live Scraping Succeeded! ${enriched.length} IPOs analyzed from Chittorgarh for week (${updatedStatus.comingWeekRange}). ✅`);
+          setTimeout(() => setSyncMessage(''), 6000);
         } else {
-          setSyncMessage(`Loaded verified institutional model (${enriched.length} IPOs) for week (${updatedStatus.comingWeekRange}). ✅`);
+          setSyncSeverity('warning');
+          setSyncMessage(`Live Chittorgarh feed unreachable; showing fallback baseline models (${enriched.length} IPOs).`);
         }
       } else {
-        setSyncMessage('Weekly Analysis Synced with verified quantitative models. ✅');
+        setSyncSeverity('warning');
+        setSyncMessage('Could not parse live IPOs from Chittorgarh; showing fallback models.');
       }
-      setTimeout(() => setSyncMessage(''), 6000);
     } catch (err) {
       console.error('Scrape error:', err);
-      setSyncMessage('Network error reaching Chittorgarh; displaying verified baseline models.');
-      setTimeout(() => setSyncMessage(''), 5000);
+      setSyncSeverity('warning');
+      setSyncMessage('Network error reaching Chittorgarh; displaying fallback baseline models.');
     } finally {
       setIsScraping(false);
     }
@@ -240,7 +266,15 @@ export const IpoPage = () => {
               Auto-scrapes <strong>Chittorgarh & SEBI</strong> filings weekly, audits 3-yr balance sheets, valuation P/Es & GMPs to prepare your weekly IPO portfolio.
             </Typography>
             {syncMessage && (
-              <Typography variant="caption" sx={{ color: 'success.main', fontWeight: 800, mt: 0.5, display: 'block' }}>
+              <Typography
+                variant="caption"
+                sx={{
+                  color: syncSeverity === 'warning' ? 'warning.main' : syncSeverity === 'info' ? 'info.main' : 'success.main',
+                  fontWeight: 800,
+                  mt: 0.5,
+                  display: 'block',
+                }}
+              >
                 {syncMessage}
               </Typography>
             )}

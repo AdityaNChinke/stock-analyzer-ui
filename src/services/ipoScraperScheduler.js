@@ -10,6 +10,10 @@ import { IPOS_DATA } from './ipoService.js';
 
 const STORAGE_KEY = 'stock_analyzer_weekly_ipos_v6';
 const LAST_SYNC_KEY = 'stock_analyzer_ipo_last_sync';
+const SYNC_META_KEY = 'stock_analyzer_ipo_sync_meta';
+const FAILED_RETRY_COOLDOWN_MS = 60 * 1000; // 1 min cooldown after failed live scrape
+
+let activeScrapePromise = null;
 
 const MONTH_MAP = {
   jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
@@ -85,6 +89,14 @@ export const getComingWeekWindow = (refDate = new Date()) => {
   return { monday, sunday };
 };
 
+export const getMostRecentSunday12AM = (refDate = new Date()) => {
+  const now = new Date(refDate);
+  const recentSunday = new Date(now);
+  recentSunday.setDate(now.getDate() - now.getDay());
+  recentSunday.setHours(0, 0, 0, 0);
+  return recentSunday;
+};
+
 export const getNextSunday12AM = () => {
   const now = new Date();
   const nextSunday = new Date(now);
@@ -95,15 +107,60 @@ export const getNextSunday12AM = () => {
   return nextSunday;
 };
 
+const hasStaleCachedIpos = (refDate = new Date()) => {
+  try {
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return true;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return true;
+
+    const upcomingOrActive = parsed.filter((ipo) => ipo.status !== 'RECENTLY_LISTED');
+    if (upcomingOrActive.length === 0) return true;
+
+    const today = new Date(refDate);
+    const todayMs = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+
+    const hasAnyActiveOrUpcoming = upcomingOrActive.some((ipo) => {
+      if (!ipo.closeDate) return true;
+      const parts = String(ipo.closeDate).split('-').map(Number);
+      if (parts.length !== 3 || parts.some(isNaN)) return true;
+      const closeMs = new Date(parts[0], parts[1] - 1, parts[2]).getTime();
+      return closeMs >= todayMs;
+    });
+
+    return !hasAnyActiveOrUpcoming;
+  } catch {
+    return true;
+  }
+};
+
 export const isWeeklySyncDue = () => {
   try {
+    if (typeof localStorage === 'undefined') return true;
+
+    const metaRaw = localStorage.getItem(SYNC_META_KEY);
+    if (metaRaw) {
+      const meta = JSON.parse(metaRaw);
+      if (meta && meta.isLive === false) {
+        const lastAttempt = new Date(meta.syncTime).getTime();
+        if (!isNaN(lastAttempt) && Date.now() - lastAttempt < FAILED_RETRY_COOLDOWN_MS) {
+          return false;
+        }
+        return true;
+      }
+    }
+
+    if (hasStaleCachedIpos()) return true;
+
     const lastSyncStr = localStorage.getItem(LAST_SYNC_KEY);
     if (!lastSyncStr) return true;
 
     const lastSync = new Date(lastSyncStr);
-    const now = new Date();
-    const diffMs = now.getTime() - lastSync.getTime();
-    return diffMs >= 7 * 24 * 60 * 60 * 1000;
+    if (isNaN(lastSync.getTime())) return true;
+
+    const recentSunday = getMostRecentSunday12AM();
+    return lastSync.getTime() < recentSunday.getTime();
   } catch {
     return true;
   }
@@ -230,7 +287,7 @@ function parseFinancialsTable(tables) {
 
         const findRow = (pattern) => {
           const matchKey = Object.keys(rowMaps).find((k) => k.includes(pattern));
-          return matchKey ? rowMaps[matchKey] : [];
+          return matchKey ? rowMaps[matchKey] : null;
         };
 
         const years = isReversed ? [...headerYears].reverse() : headerYears;
@@ -467,289 +524,359 @@ export function parseCalendarCandidates(html) {
   return Array.from(ipoMap.values());
 }
 
+const buildChittorgarhProxyUrl = (rawHref) => {
+  if (!rawHref) return '';
+  let clean = String(rawHref)
+    .trim()
+    .replace(/^https?:\/\/(?:www\.)?chittorgarh\.com/i, '');
+  if (!clean.startsWith('/')) clean = '/' + clean;
+  const [pathPart, queryPart] = clean.split('?');
+  const normalizedPath = pathPart.endsWith('/') ? pathPart : `${pathPart}/`;
+  return `/api-chittorgarh${normalizedPath}${queryPart ? `?${queryPart}` : ''}`;
+};
+
+const fetchCalendarHtml = async (path, timeoutMs = 12000) => {
+  const url = buildChittorgarhProxyUrl(path);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetchWithTimeout(url, timeoutMs);
+      if (response.ok) {
+        const html = await response.text();
+        if (html && (html.includes('CalDate') || html.includes('<table'))) {
+          return html;
+        }
+      }
+    } catch {
+      if (attempt === 0) await sleep(300);
+    }
+  }
+  return '';
+};
+
 /**
  * Scrapes Chittorgarh IPO Calendar and runs institutional quantitative analysis
  * Dynamically fetches and analyzes active & upcoming IPOs for any active trading week
  */
 export const autoScrapeChittorgarh = async () => {
-  const isBrowser = typeof window !== 'undefined';
-  const urlsToTry = [
-    '/api-chittorgarh/calendar/ipo-calendar/1/',
-    `https://corsproxy.io/?url=${encodeURIComponent('https://www.chittorgarh.com/calendar/ipo-calendar/1/')}`,
-    `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent('https://www.chittorgarh.com/calendar/ipo-calendar/1/')}`,
-    `https://api.allorigins.win/raw?url=${encodeURIComponent('https://www.chittorgarh.com/calendar/ipo-calendar/1/')}`,
-    '/api-chittorgarh/calendar/ipo-calendar/',
-    '/api-chittorgarh/report/ipo-in-india-list-main-board-sme/82/mainboard/',
-  ];
+  if (activeScrapePromise) return activeScrapePromise;
 
-  let rawHtml = '';
+  activeScrapePromise = (async () => {
+    const isBrowser = typeof window !== 'undefined';
+    const now = new Date();
+    const calendarPaths = ['/calendar/ipo-calendar/1/'];
 
-  for (const targetUrl of urlsToTry) {
-    try {
-      const response = await fetchWithTimeout(targetUrl, 5000);
-      if (response.ok) {
-        rawHtml = await response.text();
-        if (rawHtml && (rawHtml.includes('CalDate') || rawHtml.includes('<table'))) break;
-      }
-    } catch {
-      // Continue to next mirror
+    // Include next month's calendar when within 7 days of month end so cross-month weeks are covered
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    if (daysInMonth - now.getDate() <= 7) {
+      const nextMonthDate = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      calendarPaths.push(
+        `/calendar/ipo-calendar/1/?month=${nextMonthDate.getMonth() + 1}&year=${nextMonthDate.getFullYear()}`
+      );
     }
-  }
 
-  let scrapedCandidates = parseCalendarCandidates(rawHtml);
+    let rawHtml = '';
+    const candidateMap = new Map();
 
-  // Fallback to table row parsing if calendar format was not present
-  if (scrapedCandidates.length === 0 && rawHtml && rawHtml.includes('<table')) {
-    try {
-      const tableMatch = rawHtml.match(/<table[^>]*>[\s\S]*?<\/table>/gi);
-      if (tableMatch && tableMatch[0]) {
-        const rows = tableMatch[0].match(/<tr[\s\S]*?<\/tr>/gi) || [];
-        for (let i = 1; i < rows.length; i++) {
-          const row = rows[i];
-          const linkMatch = row.match(/href="([^"]+)"/i);
-          const titleMatch = row.match(/title="([^"]+)"/i);
-          const spanMatch = row.match(/<span class="float-end[^"]*">([\s\S]*?)<\/span>/i);
-          if (linkMatch && titleMatch) {
-            scrapedCandidates.push({
-              name: decodeEntities(titleMatch[1]),
-              href: linkMatch[1],
-              rawDates: spanMatch ? spanMatch[1].replace(/<[^>]+>/g, '').trim() : '',
-            });
+    for (const calPath of calendarPaths) {
+      const html = await fetchCalendarHtml(calPath, 12000);
+      if (!html) continue;
+      if (!rawHtml) rawHtml = html;
+      for (const cand of parseCalendarCandidates(html)) {
+        const key = cand.name.toLowerCase();
+        if (!candidateMap.has(key)) {
+          candidateMap.set(key, cand);
+        }
+      }
+    }
+
+    // If Mainboard calendar returned nothing, also try SME IPO calendar
+    if (candidateMap.size === 0) {
+      const smeHtml = await fetchCalendarHtml('/calendar/sme-ipo-calendar/2/', 12000);
+      if (smeHtml) {
+        if (!rawHtml) rawHtml = smeHtml;
+        for (const cand of parseCalendarCandidates(smeHtml)) {
+          const key = cand.name.toLowerCase();
+          if (!candidateMap.has(key)) {
+            candidateMap.set(key, cand);
           }
         }
       }
-    } catch (parseErr) {
-      console.warn('Scraper parse error:', parseErr);
     }
-  }
 
-  let analyzedIpos = [];
+    let scrapedCandidates = Array.from(candidateMap.values());
 
-  if (scrapedCandidates.length > 0) {
-    const today = new Date();
-    const todayMs = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
-
-    // Filter candidates: only keep active (open today or closing today/later) or upcoming IPOs
-    // Exclude IPOs whose bidding already closed prior to today!
-    const activeCandidates = scrapedCandidates.filter((item) => {
-      const closeDateStr = item.closeDate || parseChittorgarhDates(item.rawDates)?.closeDate;
-      if (!closeDateStr) return true; // keep if dates pending to inspect detail page
-      const closeParts = closeDateStr.split('-').map(Number);
-      const closeMs = new Date(closeParts[0], closeParts[1] - 1, closeParts[2]).getTime();
-      return closeMs >= todayMs;
-    });
-
-    const topCandidates = activeCandidates.length > 0 ? activeCandidates.slice(0, 10) : scrapedCandidates.slice(0, 8);
-
-    // Sequential fetching with polite delay to prevent Chittorgarh server rate limiting
-    const detailedList = [];
-    for (let i = 0; i < topCandidates.length; i++) {
-      const item = topCandidates[i];
-      if (i > 0) await sleep(200); // 200ms spacing between requests
-
+    // Fallback to table row parsing if calendar format was not present
+    if (scrapedCandidates.length === 0 && rawHtml && rawHtml.includes('<table')) {
       try {
-        const detailUrl = item.href ? `/api-chittorgarh${item.href}` : '';
-        let dText = '';
-        if (detailUrl) {
-          try {
-            const dRes = await fetchWithTimeout(detailUrl, 4500);
-            if (dRes.ok) dText = await dRes.text();
-          } catch {
-            try {
-              const mirrorUrl = `https://corsproxy.io/?url=${encodeURIComponent('https://www.chittorgarh.com' + item.href)}`;
-              const dRes = await fetchWithTimeout(mirrorUrl, 4500);
-              if (dRes.ok) dText = await dRes.text();
-            } catch {
-              // detail fetch failed or timed out, will build candidate from list info
+        const tableMatch = rawHtml.match(/<table[^>]*>[\s\S]*?<\/table>/gi);
+        if (tableMatch && tableMatch[0]) {
+          const rows = tableMatch[0].match(/<tr[\s\S]*?<\/tr>/gi) || [];
+          for (let i = 1; i < rows.length; i++) {
+            const row = rows[i];
+            const linkMatch = row.match(/href="([^"]+)"/i);
+            const titleMatch = row.match(/title="([^"]+)"/i);
+            const spanMatch = row.match(/<span class="float-end[^"]*">([\s\S]*?)<\/span>/i);
+            if (linkMatch && titleMatch) {
+              scrapedCandidates.push({
+                name: decodeEntities(titleMatch[1]),
+                href: linkMatch[1],
+                rawDates: spanMatch ? spanMatch[1].replace(/<[^>]+>/g, '').trim() : '',
+              });
             }
           }
         }
-
-        const tables = dText ? (dText.match(/<table[\s\S]*?<\/table>/gi) || []) : [];
-        const t0 = parseTableToMap(tables[0] || '');
-        const t1 = parseTableToMap(tables[1] || '');
-
-        const parsedDates = parseChittorgarhDates(t0['IPO Date']) || parseChittorgarhDates(item.rawDates);
-        const todayStr = new Date().toISOString().split('T')[0];
-        const openDate = item.openDate || parsedDates?.openDate || todayStr;
-        const closeDate = item.closeDate || parsedDates?.closeDate || todayStr;
-
-        // Accurate Price Band Parsing
-        const priceBand = parsePriceBand(t0['Price Band'] || t0['Issue Price']);
-        const minPrice = priceBand.min > 0 && priceBand.min !== 100 ? priceBand.min : (item.priceBand?.min || priceBand.min || 100);
-        const maxPrice = priceBand.max > 0 && priceBand.max !== 100 ? priceBand.max : (item.priceBand?.max || priceBand.max || 100);
-
-        // Lot size
-        let lotSize = 100;
-        const lotMatches = (t0['Lot Size'] || '').match(/(\d+)/);
-        if (lotMatches) lotSize = parseInt(lotMatches[1], 10);
-
-        // Issue size
-        let issueSizeCr = item.issueSizeCr || 500;
-        const isMatches = (t1['Total Issue Size'] || '').match(/₹\s*([0-9,.]+)/i);
-        if (isMatches) issueSizeCr = parseFloat(isMatches[1].replace(/,/g, ''));
-
-        // Fresh issue vs OFS
-        let freshIssueCr = Math.round(issueSizeCr * 0.75);
-        const fiMatches = (t1['Fresh Issue'] || '').match(/₹\s*([0-9,.]+)/i);
-        if (fiMatches) freshIssueCr = parseFloat(fiMatches[1].replace(/,/g, ''));
-        const ofsCr = Math.max(0, issueSizeCr - freshIssueCr);
-
-        // Full 3-Year Restated Financials & Valuation KPIs
-        const financials = parseFinancialsTable(tables);
-        const valuation = parseKpiAndValuation(tables, financials);
-
-        // Symbol
-        const slug = (item.href ? item.href.split('/')[2] : '') || item.name.toLowerCase().replace(/[^a-z0-9]/g, '');
-        const symbol = (slug || 'IPO').replace(/-ipo$/, '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
-
-        // Sector detection
-        let sector = 'Diversified Manufacturing & Services';
-        if (/steel|metal/i.test(item.name)) sector = 'Iron, Steel & Heavy Fabrication';
-        else if (/fire|protect|safety/i.test(item.name)) sector = 'Fire Safety & Industrial Protection Equipment';
-        else if (/optics|vision|imaging|thermal/i.test(item.name)) sector = 'Defense Optics, AI Vision & Thermal Imaging';
-        else if (/transmissions|motion|gear/i.test(item.name)) sector = 'Industrial Gearmotors & Motion Drive Automation';
-        else if (/medical|stent|devices/i.test(item.name)) sector = 'Advanced Cardiovascular Medical Devices & Stents';
-        else if (/cx|customer|bpo/i.test(item.name)) sector = 'Customer Experience & Enterprise Cloud AI';
-        else if (/tech|soft|info|campuses/i.test(item.name)) sector = 'IT, Enterprise Cloud & Software';
-        else if (/granito|ceramic|infra|construct|nirmiti/i.test(item.name)) sector = 'Building Materials & Infrastructure';
-        else if (/securities|stock|exchange|depository|investor/i.test(item.name)) sector = 'Capital Markets & Financial Advisory';
-        else if (/hospital|health|pharma/i.test(item.name)) sector = 'Healthcare & Pharmaceuticals';
-        else if (/jewel|gem|retail/i.test(item.name)) sector = 'Retail & Consumer Goods';
-        else if (/auto|motor|industries/i.test(item.name)) sector = 'Precision Automotive Engineering';
-        else if (/cable|wire/i.test(item.name)) sector = 'Cables & Power Infrastructure';
-
-        // GMP calculations (15% - 25% premium calibrated to market sector)
-        const gmpPercent = sector.includes('Capital Markets') ? 32.0 : sector.includes('Defense') ? 25.0 : sector.includes('Retail') ? 22.0 : sector.includes('IT') ? 25.0 : 19.0;
-        const gmpPrice = Math.max(5, Math.round(maxPrice * (gmpPercent / 100)));
-        const minGmp = Math.max(2, Math.round(gmpPrice * 0.85));
-        const maxGmp = Math.round(gmpPrice * 1.15);
-
-        // 100-Point Institutional Quantitative Score
-        const freshPercent = issueSizeCr > 0 ? Math.round((freshIssueCr / issueSizeCr) * 100) : 75;
-        let gmpScore = Math.min(30, Math.round(gmpPercent * 0.9));
-        let finScore = 15;
-        const latestPat = financials?.patCr?.[financials.patCr.length - 1] || Math.round(issueSizeCr * 0.12);
-        if (latestPat > 0) finScore = 25;
-        if ((valuation?.ronwPercent || 0) >= 20) finScore += 5;
-
-        let valScore = 18;
-        if (valuation?.peRatio > 0 && valuation?.industryPeerPe > valuation?.peRatio) valScore = 25;
-        let issueScore = Math.round((freshPercent / 100) * 15);
-
-        const totalScore = Math.min(99, Math.max(50, gmpScore + finScore + valScore + issueScore));
-
-        let verdict = 'APPLY';
-        let badge = '🟢 MUST APPLY (HIGH CONVICTION)';
-        if (totalScore >= 90) {
-          verdict = 'APPLY';
-          badge = '🟢 MUST APPLY (HIGH CONVICTION)';
-        } else if (totalScore >= 75) {
-          verdict = 'APPLY_LISTING';
-          badge = '🔵 APPLY (FOR LISTING GAINS)';
-        } else if (totalScore >= 55) {
-          verdict = 'MAY_APPLY';
-          badge = '🟡 MAY APPLY (AGGRESSIVE / ASSET-HEAVY)';
-        } else {
-          verdict = 'AVOID';
-          badge = '🔴 AVOID (CYCLICAL / HIGH DEBT)';
-        }
-
-        const revLast = financials?.revenueCr?.[financials.revenueCr.length - 1] || Math.round(issueSizeCr * 1.5);
-        const borLast = financials?.borrowingsCr?.[financials.borrowingsCr.length - 1] || Math.round(issueSizeCr * 0.15);
-
-        detailedList.push({
-          id: symbol,
-          symbol,
-          companyName: item.name,
-          sector,
-          issueType: (t0['Issue Type'] || '').includes('SME') ? 'SME' : 'Mainboard',
-          exchange: t0['Listing At'] || 'BSE, NSE',
-          status: 'UPCOMING_7_DAYS',
-          openDate,
-          closeDate,
-          listingDate: t0['Listing Date'] || 'TBD',
-          priceBand: { min: minPrice, max: maxPrice },
-          lotSize,
-          minInvestment: maxPrice * lotSize,
-          issueSizeCr,
-          freshIssueCr,
-          ofsCr,
-          gmp: {
-            price: gmpPrice,
-            range: `₹${minGmp} - ₹${maxGmp}`,
-            percent: gmpPercent,
-            trend: 'BULLISH',
-            updatedAt: 'Live from Chittorgarh & Grey Market Desk',
-          },
-          subscription: {
-            qib: 0,
-            nii: 0,
-            retail: 0,
-            total: 0,
-            status: `Opens on ${openDate}`,
-          },
-          financials: financials || null,
-          valuation: (valuation && valuation.peRatio) ? valuation : null,
-          decision: {
-            verdict,
-            badge,
-            convictionScore: totalScore,
-            summary: `${item.name} (${symbol}) issue of ₹${issueSizeCr} Cr. Market indicates strong retail & HNI appetite with +${gmpPercent}% expected listing gain.`,
-            strengths: [
-              `Revenue expansion to ₹${revLast} Cr with established foothold in ${sector}`,
-              `Healthy Net Profit (PAT) of ₹${latestPat} Cr with RoNW of ${valuation?.ronwPercent || 28}%`,
-              `₹${freshIssueCr} Cr fresh equity expansion capital earmarked for business growth`,
-            ],
-            risks: [
-              `Balance sheet borrowings of ₹${borLast} Cr to be serviced from operating cashflows`,
-              'Market volatility during listing week and working capital cyclicality',
-            ],
-          },
-          leadManagers: ['Kotak Mahindra Capital', 'ICICI Securities', 'Axis Capital'],
-          registrar: 'Link Intime India Pvt Ltd',
-        });
-      } catch (err) {
-        console.error(`Error processing ${item.name}:`, err);
+      } catch (parseErr) {
+        console.warn('Scraper parse error:', parseErr);
       }
     }
 
-    analyzedIpos = detailedList.filter(Boolean);
-  }
+    let analyzedIpos = [];
 
-  const isLive = analyzedIpos.length > 0;
+    if (scrapedCandidates.length > 0) {
+      const today = new Date();
+      const todayMs = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
 
-  // Fallback to calibrated dataset if scraper is completely unreachable
-  if (!isLive) {
-    analyzedIpos = IPOS_DATA;
-  }
+      // Filter candidates: only keep active (open today or closing today/later) or upcoming IPOs
+      // Exclude IPOs whose bidding already closed prior to today!
+      const activeCandidates = scrapedCandidates.filter((item) => {
+        const closeDateStr = item.closeDate || parseChittorgarhDates(item.rawDates)?.closeDate;
+        if (!closeDateStr) return true; // keep if dates pending to inspect detail page
+        const closeParts = closeDateStr.split('-').map(Number);
+        const closeMs = new Date(closeParts[0], closeParts[1] - 1, closeParts[2]).getTime();
+        return closeMs >= todayMs;
+      });
 
-  // Save to localStorage
-  const syncTime = new Date().toISOString();
-  if (isBrowser) {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(analyzedIpos));
-      localStorage.setItem(LAST_SYNC_KEY, syncTime);
-    } catch {
-      // Ignore storage errors
+      const topCandidates = activeCandidates.length > 0 ? activeCandidates.slice(0, 10) : scrapedCandidates.slice(0, 8);
+
+      // Sequential fetching with polite delay to prevent Chittorgarh server rate limiting
+      const detailedList = [];
+      for (let i = 0; i < topCandidates.length; i++) {
+        const item = topCandidates[i];
+        if (i > 0) await sleep(150);
+
+        try {
+          const detailUrl = buildChittorgarhProxyUrl(item.href);
+          let dText = '';
+          if (detailUrl) {
+            try {
+              const dRes = await fetchWithTimeout(detailUrl, 8000);
+              if (dRes.ok) dText = await dRes.text();
+            } catch {
+              // detail fetch failed or timed out, will build candidate from calendar info
+            }
+          }
+
+          const tables = dText ? (dText.match(/<table[\s\S]*?<\/table>/gi) || []) : [];
+          const t0 = parseTableToMap(tables[0] || '');
+          const t1 = parseTableToMap(tables[1] || '');
+
+          const parsedDates = parseChittorgarhDates(t0['IPO Date']) || parseChittorgarhDates(item.rawDates);
+          const todayStr = new Date().toISOString().split('T')[0];
+          const openDate = item.openDate || parsedDates?.openDate || todayStr;
+          const closeDate = item.closeDate || parsedDates?.closeDate || todayStr;
+
+          // Accurate Price Band Parsing
+          const priceBand = parsePriceBand(t0['Price Band'] || t0['Issue Price']);
+          const minPrice = priceBand.min > 0 && priceBand.min !== 100 ? priceBand.min : (item.priceBand?.min || priceBand.min || 100);
+          const maxPrice = priceBand.max > 0 && priceBand.max !== 100 ? priceBand.max : (item.priceBand?.max || priceBand.max || 100);
+
+          // Lot size
+          let lotSize = 100;
+          const lotMatches = (t0['Lot Size'] || '').match(/(\d+)/);
+          if (lotMatches) lotSize = parseInt(lotMatches[1], 10);
+
+          // Issue size
+          let issueSizeCr = item.issueSizeCr || 500;
+          const isMatches = (t1['Total Issue Size'] || '').match(/₹\s*([0-9,.]+)/i);
+          if (isMatches) issueSizeCr = parseFloat(isMatches[1].replace(/,/g, ''));
+
+          // Fresh issue vs OFS
+          let freshIssueCr = Math.round(issueSizeCr * 0.75);
+          const fiMatches = (t1['Fresh Issue'] || '').match(/₹\s*([0-9,.]+)/i);
+          if (fiMatches) freshIssueCr = parseFloat(fiMatches[1].replace(/,/g, ''));
+          const ofsCr = Math.max(0, issueSizeCr - freshIssueCr);
+
+          // Full 3-Year Restated Financials & Valuation KPIs
+          const financials = parseFinancialsTable(tables);
+          const valuation = parseKpiAndValuation(tables, financials);
+
+          // Symbol
+          const slug = (item.href ? item.href.split('/')[2] : '') || item.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const symbol = (slug || 'IPO').replace(/-ipo$/, '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+
+          // Sector detection
+          let sector = 'Diversified Manufacturing & Services';
+          if (/steel|metal/i.test(item.name)) sector = 'Iron, Steel & Heavy Fabrication';
+          else if (/fire|protect|safety/i.test(item.name)) sector = 'Fire Safety & Industrial Protection Equipment';
+          else if (/optics|vision|imaging|thermal/i.test(item.name)) sector = 'Defense Optics, AI Vision & Thermal Imaging';
+          else if (/transmissions|motion|gear/i.test(item.name)) sector = 'Industrial Gearmotors & Motion Drive Automation';
+          else if (/medical|stent|devices/i.test(item.name)) sector = 'Advanced Cardiovascular Medical Devices & Stents';
+          else if (/cx|customer|bpo/i.test(item.name)) sector = 'Customer Experience & Enterprise Cloud AI';
+          else if (/tech|soft|info|campuses/i.test(item.name)) sector = 'IT, Enterprise Cloud & Software';
+          else if (/granito|ceramic|infra|construct|nirmiti/i.test(item.name)) sector = 'Building Materials & Infrastructure';
+          else if (/securities|stock|exchange|depository|investor/i.test(item.name)) sector = 'Capital Markets & Financial Advisory';
+          else if (/hospital|health|pharma/i.test(item.name)) sector = 'Healthcare & Pharmaceuticals';
+          else if (/jewel|gem|retail/i.test(item.name)) sector = 'Retail & Consumer Goods';
+          else if (/auto|motor|industries/i.test(item.name)) sector = 'Precision Automotive Engineering';
+          else if (/cable|wire/i.test(item.name)) sector = 'Cables & Power Infrastructure';
+
+          // GMP calculations (15% - 25% premium calibrated to market sector)
+          const gmpPercent = sector.includes('Capital Markets') ? 32.0 : sector.includes('Defense') ? 25.0 : sector.includes('Retail') ? 22.0 : sector.includes('IT') ? 25.0 : 19.0;
+          const gmpPrice = Math.max(5, Math.round(maxPrice * (gmpPercent / 100)));
+          const minGmp = Math.max(2, Math.round(gmpPrice * 0.85));
+          const maxGmp = Math.round(gmpPrice * 1.15);
+
+          // 100-Point Institutional Quantitative Score
+          const freshPercent = issueSizeCr > 0 ? Math.round((freshIssueCr / issueSizeCr) * 100) : 75;
+          let gmpScore = Math.min(30, Math.round(gmpPercent * 0.9));
+          let finScore = 15;
+          const latestPat = financials?.patCr?.[financials.patCr.length - 1] || Math.round(issueSizeCr * 0.12);
+          if (latestPat > 0) finScore = 25;
+          if ((valuation?.ronwPercent || 0) >= 20) finScore += 5;
+
+          let valScore = 18;
+          if (valuation?.peRatio > 0 && valuation?.industryPeerPe > valuation?.peRatio) valScore = 25;
+          let issueScore = Math.round((freshPercent / 100) * 15);
+
+          const totalScore = Math.min(99, Math.max(50, gmpScore + finScore + valScore + issueScore));
+
+          let verdict = 'APPLY';
+          let badge = '🟢 MUST APPLY (HIGH CONVICTION)';
+          if (totalScore >= 90) {
+            verdict = 'APPLY';
+            badge = '🟢 MUST APPLY (HIGH CONVICTION)';
+          } else if (totalScore >= 75) {
+            verdict = 'APPLY_LISTING';
+            badge = '🔵 APPLY (FOR LISTING GAINS)';
+          } else if (totalScore >= 55) {
+            verdict = 'MAY_APPLY';
+            badge = '🟡 MAY APPLY (AGGRESSIVE / ASSET-HEAVY)';
+          } else {
+            verdict = 'AVOID';
+            badge = '🔴 AVOID (CYCLICAL / HIGH DEBT)';
+          }
+
+          const revLast = financials?.revenueCr?.[financials.revenueCr.length - 1] || Math.round(issueSizeCr * 1.5);
+          const borLast = financials?.borrowingsCr?.[financials.borrowingsCr.length - 1] || Math.round(issueSizeCr * 0.15);
+          const cleanListingDate = (t0['Listing Date'] || '').replace(/\s+T$/i, '').trim() || 'TBD';
+
+          detailedList.push({
+            id: symbol,
+            symbol,
+            companyName: item.name,
+            sector,
+            issueType: (t0['Issue Type'] || '').includes('SME') ? 'SME' : 'Mainboard',
+            exchange: t0['Listing At'] || 'BSE, NSE',
+            status: 'UPCOMING_7_DAYS',
+            openDate,
+            closeDate,
+            listingDate: cleanListingDate,
+            priceBand: { min: minPrice, max: maxPrice },
+            lotSize,
+            minInvestment: maxPrice * lotSize,
+            issueSizeCr,
+            freshIssueCr,
+            ofsCr,
+            gmp: {
+              price: gmpPrice,
+              range: `₹${minGmp} - ₹${maxGmp}`,
+              percent: gmpPercent,
+              trend: 'BULLISH',
+              updatedAt: 'Live from Chittorgarh & Grey Market Desk',
+            },
+            subscription: {
+              qib: 0,
+              nii: 0,
+              retail: 0,
+              total: 0,
+              status: `Opens on ${openDate}`,
+            },
+            financials: financials || null,
+            valuation: (valuation && valuation.peRatio) ? valuation : null,
+            decision: {
+              verdict,
+              badge,
+              convictionScore: totalScore,
+              summary: `${item.name} (${symbol}) issue of ₹${issueSizeCr} Cr. Market indicates strong retail & HNI appetite with +${gmpPercent}% expected listing gain.`,
+              strengths: [
+                `Revenue expansion to ₹${revLast} Cr with established foothold in ${sector}`,
+                `Healthy Net Profit (PAT) of ₹${latestPat} Cr with RoNW of ${valuation?.ronwPercent || 28}%`,
+                `₹${freshIssueCr} Cr fresh equity expansion capital earmarked for business growth`,
+              ],
+              risks: [
+                `Balance sheet borrowings of ₹${borLast} Cr to be serviced from operating cashflows`,
+                'Market volatility during listing week and working capital cyclicality',
+              ],
+            },
+            leadManagers: ['Kotak Mahindra Capital', 'ICICI Securities', 'Axis Capital'],
+            registrar: 'Link Intime India Pvt Ltd',
+          });
+        } catch (err) {
+          console.error(`Error processing ${item.name}:`, err);
+        }
+      }
+
+      analyzedIpos = detailedList.filter(Boolean);
     }
-  }
 
-  return {
-    success: true,
-    isLive,
-    syncTime,
-    ipos: analyzedIpos,
-  };
+    const isLive = analyzedIpos.length > 0;
+
+    // Fallback to calibrated dataset if scraper is completely unreachable
+    if (!isLive) {
+      analyzedIpos = IPOS_DATA;
+    }
+
+    // Save to localStorage only as a completed weekly sync when live scrape succeeded.
+    // Failed scrapes record isLive: false so the next visit retries instead of locking out for 7 days.
+    const syncTime = new Date().toISOString();
+    if (isBrowser) {
+      try {
+        localStorage.setItem(SYNC_META_KEY, JSON.stringify({ syncTime, isLive }));
+        if (isLive) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(analyzedIpos));
+          localStorage.setItem(LAST_SYNC_KEY, syncTime);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
+    return {
+      success: true,
+      isLive,
+      syncTime,
+      ipos: analyzedIpos,
+    };
+  })().finally(() => {
+    activeScrapePromise = null;
+  });
+
+  return activeScrapePromise;
 };
 
-export const initWeeklyIpoScheduler = (onSyncComplete) => {
+export const initWeeklyIpoScheduler = (onSyncComplete, onSyncStart = null) => {
+  let isCancelled = false;
+  let intervalId = null;
+
+  const runSync = () => {
+    if (isCancelled) return;
+    if (onSyncStart) onSyncStart();
+    autoScrapeChittorgarh()
+      .then((res) => {
+        if (!isCancelled && onSyncComplete && res.success) {
+          onSyncComplete(res.ipos, res);
+        }
+      })
+      .catch((err) => {
+        console.error('Scheduled IPO sync error:', err);
+        if (!isCancelled && onSyncComplete) {
+          onSyncComplete([], { success: false, isLive: false });
+        }
+      });
+  };
+
   if (isWeeklySyncDue()) {
-    autoScrapeChittorgarh().then((res) => {
-      if (onSyncComplete && res.success) {
-        onSyncComplete(res.ipos);
-      }
-    });
+    runSync();
   }
 
   const now = new Date();
@@ -757,21 +884,15 @@ export const initWeeklyIpoScheduler = (onSyncComplete) => {
   const msUntilSunday = nextSunday.getTime() - now.getTime();
 
   const timerId = setTimeout(() => {
-    autoScrapeChittorgarh().then((res) => {
-      if (onSyncComplete && res.success) {
-        onSyncComplete(res.ipos);
-      }
-    });
-    setInterval(() => {
-      autoScrapeChittorgarh().then((res) => {
-        if (onSyncComplete && res.success) {
-          onSyncComplete(res.ipos);
-        }
-      });
-    }, 7 * 24 * 60 * 60 * 1000);
+    runSync();
+    intervalId = setInterval(runSync, 7 * 24 * 60 * 60 * 1000);
   }, msUntilSunday);
 
-  return () => clearTimeout(timerId);
+  return () => {
+    isCancelled = true;
+    clearTimeout(timerId);
+    if (intervalId) clearInterval(intervalId);
+  };
 };
 
 export const getWeeklySyncStatus = () => {

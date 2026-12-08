@@ -6,7 +6,7 @@
     },
     {
       "source": "/api-chittorgarh/:path*",
-      "destination": "https://www.chittorgarh.com/:path*"
+      "destination": "/api/chittorgarh?path=:path*"
     },
     {
       "source": "/(.*)",
