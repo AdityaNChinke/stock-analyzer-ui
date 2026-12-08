@@ -48,16 +48,16 @@ export function parsePriceBand(str) {
     .replace(/&[a-z0-9#]+;/gi, ' ')
     .trim();
 
-  const rangeMatch = cleaned.match(/(\d+)\s*(?:to|-)\s*(\d+)/i);
+  const rangeMatch = cleaned.match(/(\d+(?:\.\d+)?)\s*(?:to|-)\s*(\d+(?:\.\d+)?)/i);
   if (rangeMatch) {
-    const p1 = parseInt(rangeMatch[1], 10);
-    const p2 = parseInt(rangeMatch[2], 10);
+    const p1 = Math.round(parseFloat(rangeMatch[1]));
+    const p2 = Math.round(parseFloat(rangeMatch[2]));
     return { min: Math.min(p1, p2), max: Math.max(p1, p2) };
   }
 
-  const singleMatch = cleaned.match(/(\d+)/);
+  const singleMatch = cleaned.match(/(\d+(?:\.\d+)?)/);
   if (singleMatch) {
-    const p = parseInt(singleMatch[1], 10);
+    const p = Math.round(parseFloat(singleMatch[1]));
     return { min: p, max: p };
   }
 
@@ -535,9 +535,32 @@ const buildChittorgarhProxyUrl = (rawHref) => {
   return `/api-chittorgarh${normalizedPath}${queryPart ? `?${queryPart}` : ''}`;
 };
 
-const fetchCalendarHtml = async (path, timeoutMs = 12000) => {
-  const url = buildChittorgarhProxyUrl(path);
-  for (let attempt = 0; attempt < 2; attempt++) {
+const buildDirectVercelFunctionUrl = (rawHref) => {
+  if (!rawHref) return '';
+  let clean = String(rawHref)
+    .trim()
+    .replace(/^https?:\/\/(?:www\.)?chittorgarh\.com/i, '');
+  if (!clean.startsWith('/')) clean = '/' + clean;
+  const [pathPart, queryPart] = clean.split('?');
+  const normalizedPath = pathPart.endsWith('/') ? pathPart : `${pathPart}/`;
+  const base = `/api/chittorgarh?path=${encodeURIComponent(normalizedPath.replace(/^\/+/, ''))}`;
+  return queryPart ? `${base}&${queryPart}` : base;
+};
+
+const isLocalDevHost = () => {
+  try {
+    return typeof window !== 'undefined' && /^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+  } catch {
+    return false;
+  }
+};
+
+const fetchChittorgarhHtml = async (path, timeoutMs = 10000) => {
+  const proxyUrl = buildChittorgarhProxyUrl(path);
+  const urls = isLocalDevHost() ? [proxyUrl] : [buildDirectVercelFunctionUrl(path), proxyUrl];
+
+  for (const url of urls) {
+    if (!url) continue;
     try {
       const response = await fetchWithTimeout(url, timeoutMs);
       if (response.ok) {
@@ -547,10 +570,107 @@ const fetchCalendarHtml = async (path, timeoutMs = 12000) => {
         }
       }
     } catch {
-      if (attempt === 0) await sleep(300);
+      // Try next endpoint
     }
   }
   return '';
+};
+
+const parseWebnodejsCandidates = (rows) => {
+  if (!Array.isArray(rows)) return [];
+  const results = [];
+
+  for (const row of rows) {
+    const companyHtml = String(row['Company'] || '');
+    const hrefMatch = companyHtml.match(/href="([^"]+)"/i);
+    const rawHref = hrefMatch ? hrefMatch[1].replace(/^https?:\/\/(?:www\.)?chittorgarh\.com/i, '') : '';
+    const rawName = String(row['~IPO'] || row['~compare_name'] || companyHtml.replace(/<[^>]+>/g, ' '))
+      .replace(/&amp;/g, '&')
+      .replace(/&#x27;/g, "'")
+      .replace(/\s+(Ltd\.?|Limited|Private Limited)$/i, '')
+      .replace(/\s+IPO$/i, '')
+      .trim();
+
+    if (!rawName || rawName.length < 3) continue;
+
+    const openIso = String(row['~Issue_Open_Date'] || '').split('T')[0];
+    const closeIso = String(row['~IssueCloseDate'] || '').split('T')[0];
+    const listingIso = String(row['~ListingDate'] || '').split('T')[0];
+    if (!openIso && !closeIso) continue;
+
+    const priceBand = parsePriceBand(String(row['Issue Price (Rs.)'] || ''));
+    const issueSizeCr = parseFloat(String(row['Total Issue Amount (Incl.Firm reservations) (Rs.cr.)'] || '').replace(/,/g, '')) || 0;
+    const freshIssueCr = parseFloat(String(row['Fresh Capital (Rs.cr.)'] || '').replace(/,/g, '')) || 0;
+    const ofsCr = parseFloat(String(row['Offer for sale (Rs.cr.)'] || '').replace(/,/g, '')) || 0;
+    const leadMgrRaw = String(row['Left Lead Manager'] || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const issueType = String(row['Issue Category'] || '').toLowerCase().includes('sme') ? 'SME' : 'Mainboard';
+
+    results.push({
+      name: rawName,
+      openDate: openIso,
+      closeDate: closeIso,
+      listingDate: listingIso || 'TBD',
+      rawDates: `${row['Opening Date'] || ''} to ${row['Closing Date'] || ''}`.trim(),
+      priceBand,
+      issueSizeCr,
+      freshIssueCr,
+      ofsCr,
+      issueType,
+      description: '',
+      exchange: String(row['Listing at'] || 'BSE, NSE').trim() || 'BSE, NSE',
+      leadManagers: leadMgrRaw ? [leadMgrRaw] : null,
+      href: rawHref || (row['~URLRewrite_Folder_Name'] ? `/ipo/${row['~URLRewrite_Folder_Name']}/` : ''),
+    });
+  }
+
+  return results;
+};
+
+const fetchWebnodejsCandidates = async (refDate = new Date()) => {
+  const m = refDate.getMonth() + 1;
+  const y = refDate.getFullYear();
+  const fyStart = m >= 4 ? y : y - 1;
+  const fy = `${fyStart}-${String(fyStart + 1).slice(-2)}`;
+
+  const endpoints = [
+    `https://webnodejs.chittorgarh.com/cloud/report/data-read/82/1/${m}/${y}/${fy}/0/mainboard/0`,
+    `https://webnodejs.chittorgarh.com/cloud/report/data-read/82/1/${m}/${y}/${fy}/0/all/0`,
+  ];
+
+  for (const url of endpoints) {
+    try {
+      const response = await fetchWithTimeout(url, 10000);
+      if (!response.ok) continue;
+      const json = await response.json();
+      const parsed = parseWebnodejsCandidates(json?.reportTableData);
+      if (parsed.length > 0) return parsed;
+    } catch {
+      // Try next endpoint
+    }
+  }
+  return [];
+};
+
+const mergeCandidate = (target, incoming) => {
+  if (!target.openDate && incoming.openDate) target.openDate = incoming.openDate;
+  if (!target.closeDate && incoming.closeDate) target.closeDate = incoming.closeDate;
+  if (!target.listingDate && incoming.listingDate) target.listingDate = incoming.listingDate;
+  if ((!target.issueSizeCr || target.issueSizeCr === 0) && incoming.issueSizeCr > 0) {
+    target.issueSizeCr = incoming.issueSizeCr;
+  }
+  if ((!target.freshIssueCr || target.freshIssueCr === 0) && incoming.freshIssueCr > 0) {
+    target.freshIssueCr = incoming.freshIssueCr;
+  }
+  if ((!target.ofsCr || target.ofsCr === 0) && incoming.ofsCr > 0) {
+    target.ofsCr = incoming.ofsCr;
+  }
+  if ((target.priceBand?.min === 100 && target.priceBand?.max === 100) && incoming.priceBand) {
+    target.priceBand = incoming.priceBand;
+  }
+  if (!target.href && incoming.href) target.href = incoming.href;
+  if (!target.issueType && incoming.issueType) target.issueType = incoming.issueType;
+  if (!target.leadManagers && incoming.leadManagers) target.leadManagers = incoming.leadManagers;
+  if (incoming.exchange && target.exchange === 'BSE, NSE') target.exchange = incoming.exchange;
 };
 
 /**
@@ -578,26 +698,43 @@ export const autoScrapeChittorgarh = async () => {
     const candidateMap = new Map();
 
     for (const calPath of calendarPaths) {
-      const html = await fetchCalendarHtml(calPath, 12000);
+      const html = await fetchChittorgarhHtml(calPath, 10000);
       if (!html) continue;
       if (!rawHtml) rawHtml = html;
       for (const cand of parseCalendarCandidates(html)) {
         const key = cand.name.toLowerCase();
         if (!candidateMap.has(key)) {
           candidateMap.set(key, cand);
+        } else {
+          mergeCandidate(candidateMap.get(key), cand);
         }
       }
     }
 
-    // If Mainboard calendar returned nothing, also try SME IPO calendar
+    // Fallback to Chittorgarh's direct CORS-enabled JSON API (works from browser even if Cloudflare blocks serverless proxy IPs)
     if (candidateMap.size === 0) {
-      const smeHtml = await fetchCalendarHtml('/calendar/sme-ipo-calendar/2/', 12000);
+      const jsonCandidates = await fetchWebnodejsCandidates(now);
+      for (const cand of jsonCandidates) {
+        const key = cand.name.toLowerCase();
+        if (!candidateMap.has(key)) {
+          candidateMap.set(key, cand);
+        } else {
+          mergeCandidate(candidateMap.get(key), cand);
+        }
+      }
+    }
+
+    // Secondary fallback to SME IPO calendar HTML if still empty
+    if (candidateMap.size === 0) {
+      const smeHtml = await fetchChittorgarhHtml('/calendar/sme-ipo-calendar/2/', 10000);
       if (smeHtml) {
         if (!rawHtml) rawHtml = smeHtml;
         for (const cand of parseCalendarCandidates(smeHtml)) {
           const key = cand.name.toLowerCase();
           if (!candidateMap.has(key)) {
             candidateMap.set(key, cand);
+          } else {
+            mergeCandidate(candidateMap.get(key), cand);
           }
         }
       }
@@ -646,23 +783,32 @@ export const autoScrapeChittorgarh = async () => {
         return closeMs >= todayMs;
       });
 
+      // Sort chronologically by openDate ascending, prioritizing Mainboard over SME
+      activeCandidates.sort((a, b) => {
+        const aType = a.issueType === 'SME' ? 1 : 0;
+        const bType = b.issueType === 'SME' ? 1 : 0;
+        if (aType !== bType) return aType - bType;
+        return String(a.openDate || '9999-12-31').localeCompare(String(b.openDate || '9999-12-31'));
+      });
+
       const topCandidates = activeCandidates.length > 0 ? activeCandidates.slice(0, 10) : scrapedCandidates.slice(0, 8);
 
-      // Sequential fetching with polite delay to prevent Chittorgarh server rate limiting
+      // Sequential fetching with polite delay; skip remaining detail HTML requests if proxy is blocked upstream
       const detailedList = [];
+      let consecutiveDetailFailures = 0;
+
       for (let i = 0; i < topCandidates.length; i++) {
         const item = topCandidates[i];
-        if (i > 0) await sleep(150);
+        if (i > 0 && consecutiveDetailFailures < 2) await sleep(150);
 
         try {
-          const detailUrl = buildChittorgarhProxyUrl(item.href);
           let dText = '';
-          if (detailUrl) {
-            try {
-              const dRes = await fetchWithTimeout(detailUrl, 8000);
-              if (dRes.ok) dText = await dRes.text();
-            } catch {
-              // detail fetch failed or timed out, will build candidate from calendar info
+          if (item.href && consecutiveDetailFailures < 2) {
+            dText = await fetchChittorgarhHtml(item.href, 7000);
+            if (!dText) {
+              consecutiveDetailFailures += 1;
+            } else {
+              consecutiveDetailFailures = 0;
             }
           }
 
@@ -680,8 +826,8 @@ export const autoScrapeChittorgarh = async () => {
           const minPrice = priceBand.min > 0 && priceBand.min !== 100 ? priceBand.min : (item.priceBand?.min || priceBand.min || 100);
           const maxPrice = priceBand.max > 0 && priceBand.max !== 100 ? priceBand.max : (item.priceBand?.max || priceBand.max || 100);
 
-          // Lot size
-          let lotSize = 100;
+          // Lot size (compute SEBI ~₹14,800 retail lot size fallback if detail HTML is unavailable)
+          let lotSize = Math.max(1, Math.round(14800 / Math.max(1, maxPrice)));
           const lotMatches = (t0['Lot Size'] || '').match(/(\d+)/);
           if (lotMatches) lotSize = parseInt(lotMatches[1], 10);
 
@@ -691,10 +837,10 @@ export const autoScrapeChittorgarh = async () => {
           if (isMatches) issueSizeCr = parseFloat(isMatches[1].replace(/,/g, ''));
 
           // Fresh issue vs OFS
-          let freshIssueCr = Math.round(issueSizeCr * 0.75);
+          let freshIssueCr = item.freshIssueCr > 0 ? item.freshIssueCr : Math.round(issueSizeCr * 0.75);
           const fiMatches = (t1['Fresh Issue'] || '').match(/₹\s*([0-9,.]+)/i);
           if (fiMatches) freshIssueCr = parseFloat(fiMatches[1].replace(/,/g, ''));
-          const ofsCr = Math.max(0, issueSizeCr - freshIssueCr);
+          const ofsCr = item.ofsCr > 0 ? item.ofsCr : Math.max(0, Number((issueSizeCr - freshIssueCr).toFixed(2)));
 
           // Full 3-Year Restated Financials & Valuation KPIs
           const financials = parseFinancialsTable(tables);
@@ -714,11 +860,11 @@ export const autoScrapeChittorgarh = async () => {
           else if (/cx|customer|bpo/i.test(item.name)) sector = 'Customer Experience & Enterprise Cloud AI';
           else if (/tech|soft|info|campuses/i.test(item.name)) sector = 'IT, Enterprise Cloud & Software';
           else if (/granito|ceramic|infra|construct|nirmiti/i.test(item.name)) sector = 'Building Materials & Infrastructure';
-          else if (/securities|stock|exchange|depository|investor/i.test(item.name)) sector = 'Capital Markets & Financial Advisory';
+          else if (/securities|stock|exchange|depository|investor|finance|holdings/i.test(item.name)) sector = 'Capital Markets & Financial Services';
           else if (/hospital|health|pharma/i.test(item.name)) sector = 'Healthcare & Pharmaceuticals';
           else if (/jewel|gem|retail/i.test(item.name)) sector = 'Retail & Consumer Goods';
           else if (/auto|motor|industries/i.test(item.name)) sector = 'Precision Automotive Engineering';
-          else if (/cable|wire/i.test(item.name)) sector = 'Cables & Power Infrastructure';
+          else if (/cable|wire|transformer/i.test(item.name)) sector = 'Cables & Power Infrastructure';
 
           // GMP calculations (15% - 25% premium calibrated to market sector)
           const gmpPercent = sector.includes('Capital Markets') ? 32.0 : sector.includes('Defense') ? 25.0 : sector.includes('Retail') ? 22.0 : sector.includes('IT') ? 25.0 : 19.0;
@@ -758,15 +904,15 @@ export const autoScrapeChittorgarh = async () => {
 
           const revLast = financials?.revenueCr?.[financials.revenueCr.length - 1] || Math.round(issueSizeCr * 1.5);
           const borLast = financials?.borrowingsCr?.[financials.borrowingsCr.length - 1] || Math.round(issueSizeCr * 0.15);
-          const cleanListingDate = (t0['Listing Date'] || '').replace(/\s+T$/i, '').trim() || 'TBD';
+          const cleanListingDate = (t0['Listing Date'] || '').replace(/\s+T$/i, '').trim() || item.listingDate || 'TBD';
 
           detailedList.push({
             id: symbol,
             symbol,
             companyName: item.name,
             sector,
-            issueType: (t0['Issue Type'] || '').includes('SME') ? 'SME' : 'Mainboard',
-            exchange: t0['Listing At'] || 'BSE, NSE',
+            issueType: item.issueType || ((t0['Issue Type'] || '').includes('SME') ? 'SME' : 'Mainboard'),
+            exchange: t0['Listing At'] || item.exchange || 'BSE, NSE',
             status: 'UPCOMING_7_DAYS',
             openDate,
             closeDate,
@@ -808,7 +954,7 @@ export const autoScrapeChittorgarh = async () => {
                 'Market volatility during listing week and working capital cyclicality',
               ],
             },
-            leadManagers: ['Kotak Mahindra Capital', 'ICICI Securities', 'Axis Capital'],
+            leadManagers: item.leadManagers || ['Kotak Mahindra Capital', 'ICICI Securities', 'Axis Capital'],
             registrar: 'Link Intime India Pvt Ltd',
           });
         } catch (err) {

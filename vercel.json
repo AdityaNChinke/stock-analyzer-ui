@@ -9,7 +9,7 @@
       "destination": "/api/chittorgarh?path=:path*"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|api-chittorgarh/).*)",
       "destination": "/index.html"
     }
   ]
